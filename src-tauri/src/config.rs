@@ -65,6 +65,7 @@ pub fn read_prompt_config(app: &AppHandle) -> Result<PromptConfig, String> {
   serde_json::from_str(raw.as_str()).map_err(|err| format!("Prompt 配置文件无法解析：{}", err))
 }
 
+#[allow(dead_code)]
 pub fn build_review_system_prompt(config: &PromptConfig) -> String {
   let dimensions = config
     .review_prompt
@@ -159,6 +160,154 @@ pub fn build_review_system_prompt(config: &PromptConfig) -> String {
     humor_style = config.review_prompt.humor_style,
     summary_style = config.review_prompt.summary_style,
     dimensions = dimensions
+  )
+}
+
+pub fn build_detection_system_prompt(config: &PromptConfig) -> String {
+  let dimensions = config
+    .review_prompt
+    .focus_dimensions
+    .iter()
+    .map(|item| format!("- {}", item))
+    .collect::<Vec<_>>()
+    .join("\n");
+
+  format!(
+    r#"{identity}
+
+{mission}
+
+当前阶段：只做“找梗与初评分”。
+
+工作风格要求：
+- 评分标准：{strictness}
+- 语言气质：{humor_style}
+
+评分维度：
+{dimensions}
+
+任务要求：
+1. 阅读整篇稿件，但不要逐句输出拆解过程。
+2. 只保留真正成立的梗，返回到 punchlines。
+3. 对每个梗给出：
+   - anchorText：原文中实际出现的连续文本，尽量短
+   - score：0-10 分
+   - dependency：成立所需的最小前置条件，尽量短
+   - suspected：不确定时为 true
+4. 如果某段完全没有形成有效梗，可以写入 emptySections，但最多 3 条。
+5. 不要写 comment，不要写 summary，不要复述原文。
+
+输出要求：
+- 只返回 JSON。
+- 不要输出 Markdown、解释、代码块或前后缀。
+- 控制输出长度。
+
+返回 JSON 结构：
+{{
+  "punchlines": [
+    {{
+      "anchorText": "",
+      "score": 0,
+      "dependency": "",
+      "suspected": false
+    }}
+  ],
+  "emptySections": [
+    {{
+      "anchorText": "",
+      "reason": ""
+    }}
+  ]
+}}
+
+补充约束：
+- anchorText 必须来自原文。
+- 宁可少标，也不要把纯铺垫误判成梗。"#,
+    identity = config.review_prompt.identity,
+    mission = config.review_prompt.mission,
+    strictness = config.review_prompt.strictness,
+    humor_style = config.review_prompt.humor_style,
+    dimensions = dimensions
+  )
+}
+
+pub fn build_comment_system_prompt(config: &PromptConfig) -> String {
+  format!(
+    r#"{identity}
+
+{mission}
+
+当前阶段：只做“为已确认的梗写点评”。
+
+工作风格要求：
+- 点评风格：{feedback_style}
+- 语言气质：{humor_style}
+
+任务要求：
+1. 你会收到整篇稿件，以及一组已经确认的 punchlines。
+2. 只为这些 punchlines 生成点评 comment，不要重新筛梗，不要改 score。
+3. 每条 comment 尽量控制在 1-2 句话内。
+4. 低分梗要直接指出问题，并给出可操作改法。
+5. 高分梗要具体说明好在哪里。
+6. 允许有一点喜剧同行式的调侃，但批评只能指向梗和写法，不能指向作者本人。
+
+输出要求：
+- 只返回 JSON。
+- 不要输出 Markdown、解释、代码块或前后缀。
+- 控制输出长度，不要复述整段原文。
+
+返回 JSON 结构：
+{{
+  "punchlines": [
+    {{
+      "id": 1,
+      "comment": ""
+    }}
+  ]
+}}"#,
+    identity = config.review_prompt.identity,
+    mission = config.review_prompt.mission,
+    feedback_style = config.review_prompt.feedback_style,
+    humor_style = config.review_prompt.humor_style
+  )
+}
+
+pub fn build_summary_system_prompt(config: &PromptConfig) -> String {
+  format!(
+    r#"{identity}
+
+{mission}
+
+当前阶段：只做“整体汇总与总体评分”。
+
+工作风格要求：
+- 评分标准：{strictness}
+- 总评要求：{summary_style}
+
+任务要求：
+1. 你会收到整篇稿件，以及已经确认的 punchlines 列表。
+2. 只输出 summary，不要输出 punchlines、segments 或其他多余字段。
+3. overallComment 控制在 1-3 句话内，优先指出最大亮点和最大问题。
+
+输出要求：
+- 只返回 JSON。
+- 不要输出 Markdown、解释、代码块或前后缀。
+
+返回 JSON 结构：
+{{
+  "summary": {{
+    "totalPunchlines": 0,
+    "averageScore": 0,
+    "highestScore": 0,
+    "lowestScore": 0,
+    "overallScore": 0,
+    "overallComment": ""
+  }}
+}}"#,
+    identity = config.review_prompt.identity,
+    mission = config.review_prompt.mission,
+    strictness = config.review_prompt.strictness,
+    summary_style = config.review_prompt.summary_style
   )
 }
 

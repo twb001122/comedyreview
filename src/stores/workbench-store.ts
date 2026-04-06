@@ -178,9 +178,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         documentId,
         stage: 'starting',
         completedChunks: 0,
-        totalChunks: 1,
+        totalChunks: 4,
         percent: 0,
-        message: '正在准备整篇检查',
+        message: '第一步：正在整篇识别真正的梗',
       },
     })
     try {

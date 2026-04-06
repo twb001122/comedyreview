@@ -261,6 +261,44 @@ pub struct EmptySectionReview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReviewDetectionResponse {
+  #[serde(default)]
+  pub punchlines: Vec<DetectedPunchline>,
+  #[serde(default)]
+  pub empty_sections: Vec<EmptySectionReview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedPunchline {
+  pub anchor_text: String,
+  pub score: f64,
+  pub dependency: Option<String>,
+  pub suspected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewCommentsResponse {
+  #[serde(default)]
+  pub punchlines: Vec<PunchlineCommentDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PunchlineCommentDraft {
+  pub id: i64,
+  pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSummaryResponse {
+  pub summary: ReviewSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewAnalysis {
   pub summary: ReviewSummary,
   #[serde(default)]

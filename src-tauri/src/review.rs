@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use regex::Regex;
 use reqwest::Client;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
@@ -9,16 +11,25 @@ use crate::{
   config,
   db,
   models::{
-    ConnectionTestResult, DocumentPayload, ReviewAnalysis, ReviewProgressPayload,
-    ReviewRunResult, SaveSettingsPayload,
+    ConnectionTestResult, DetectedPunchline, DocumentPayload, PunchlineReview, ReviewAnalysis,
+    ReviewCommentsResponse, ReviewDetectionResponse, ReviewProgressPayload, ReviewRunResult,
+    ReviewSummaryResponse, SaveSettingsPayload,
   },
 };
+
+#[derive(Debug, Clone)]
+struct StagedPunchline {
+  id: i64,
+  anchor_text: String,
+  score: f64,
+  dependency: Option<String>,
+  suspected: bool,
+}
 
 pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<ReviewRunResult, String> {
   let conn = db::connect(app)?;
   let source_document = db::load_document_by_id(&conn, &document_id)?;
   let prompt_config = config::read_prompt_config(app)?;
-  let review_system_prompt = config::build_review_system_prompt(&prompt_config);
   let review_iteration = next_review_iteration(&conn, &document_id)?;
   let review_title = next_review_title(&conn, &source_document.title, source_document.parent_folder_id.as_deref())?;
 
@@ -48,8 +59,8 @@ pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<Re
     output_document.id.as_str(),
     "preparing",
     0,
-    1,
-    "正在准备整篇检查",
+    4,
+    "正在准备三阶段检查",
   );
 
   if settings.base_url.trim().is_empty() || settings.model_id.trim().is_empty() || settings.api_key.trim().is_empty() {
@@ -69,10 +80,10 @@ pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<Re
   emit_progress(
     app,
     output_document.id.as_str(),
-    "requesting",
+    "detecting",
     0,
-    1,
-    "正在提交整篇稿件给模型",
+    4,
+    "第一步：正在整篇识别真正的梗",
   );
 
   match call_review_api(
@@ -80,7 +91,9 @@ pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<Re
     settings.model_id.as_str(),
     settings.api_key.as_str(),
     settings.max_tokens,
-    review_system_prompt.as_str(),
+    &prompt_config,
+    app,
+    output_document.id.as_str(),
     source_document.markdown_snapshot.as_str(),
   )
   .await
@@ -90,8 +103,8 @@ pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<Re
         app,
         output_document.id.as_str(),
         "assembling",
-        1,
-        1,
+        4,
+        4,
         "模型已返回，正在生成检查版",
       );
       update_review_job(&conn, &review_job_id, "completed", Some(raw_response))?;
@@ -99,8 +112,8 @@ pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<Re
         app,
         output_document.id.as_str(),
         "done",
-        1,
-        1,
+        4,
+        4,
         "检查完成，正在打开检查版",
       );
       Ok(ReviewRunResult {
@@ -115,7 +128,7 @@ pub async fn run_humor_review(app: &AppHandle, document_id: String) -> Result<Re
         output_document.id.as_str(),
         "failed",
         0,
-        1,
+        4,
         err.clone(),
       );
       update_review_job(&conn, &review_job_id, "failed", Some(err.clone()))?;
@@ -164,7 +177,6 @@ pub async fn test_review_request(
 ) -> Result<ConnectionTestResult, String> {
   let settings = db::resolve_provider_settings(app, payload)?;
   let prompt_config = config::read_prompt_config(app)?;
-  let review_system_prompt = config::build_review_system_prompt(&prompt_config);
   if settings.base_url.trim().is_empty() || settings.model_id.trim().is_empty() || settings.api_key.trim().is_empty() {
     return Ok(ConnectionTestResult {
       ok: false,
@@ -177,7 +189,7 @@ pub async fn test_review_request(
     settings.model_id.as_str(),
     settings.api_key.as_str(),
     settings.max_tokens,
-    review_system_prompt.as_str(),
+    &prompt_config,
     prompt_config.review_probe_markdown.as_str(),
   )
   .await
@@ -267,7 +279,9 @@ async fn call_review_api(
   model_id: &str,
   api_key: &str,
   max_tokens: i64,
-  system_prompt: &str,
+  prompt_config: &crate::models::PromptConfig,
+  app: &AppHandle,
+  progress_document_id: &str,
   markdown: &str,
 ) -> Result<(ReviewAnalysis, String), String> {
   let endpoint = normalize_endpoint(base_url);
@@ -277,37 +291,113 @@ async fn call_review_api(
     .build()
     .map_err(|err| err.to_string())?;
 
-  let response_body = match send_review_request(
+  let detection_prompt = config::build_detection_system_prompt(prompt_config);
+  let detection_user = format!(
+    "请阅读下面这篇完整单口喜剧稿件，并只返回真正成立的梗列表与必要的空段提示：\n\n{}",
+    markdown
+  );
+  let detection_body = send_review_request_with_compat(
     &client,
     endpoint.as_str(),
     model_id,
     api_key,
-    system_prompt,
-    markdown,
-    max_tokens,
-    true,
+    detection_prompt.as_str(),
+    detection_user.as_str(),
+    stage_max_tokens(max_tokens, ReviewStage::Detect),
   )
-  .await
-  {
-    Ok(body) => body,
-    Err(err) if should_retry_with_compat(err.as_str()) => {
-      send_review_request(
-        &client,
-        endpoint.as_str(),
-        model_id,
-        api_key,
-        system_prompt,
-        markdown,
-        max_tokens.clamp(1024, 4096),
-        false,
-      )
-      .await
-      .map_err(|retry_err| format!("{err}；兼容重试也失败：{retry_err}"))?
-    }
-    Err(err) => return Err(err),
-  };
-  let analysis = parse_review_analysis(response_body.as_str())?;
-  Ok((analysis, response_body))
+  .await?;
+  let detection =
+    parse_structured_response::<ReviewDetectionResponse>(detection_body.as_str(), "笑点识别阶段")?;
+
+  let staged_punchlines = detection
+    .punchlines
+    .iter()
+    .enumerate()
+    .filter_map(|(index, item)| {
+      let anchor_text = item.anchor_text.trim().to_string();
+      if anchor_text.is_empty() {
+        return None;
+      }
+      Some(StagedPunchline {
+        id: (index + 1) as i64,
+        anchor_text,
+        score: item.score,
+        dependency: item
+          .dependency
+          .as_ref()
+          .map(|value| value.trim().to_string())
+          .filter(|value| !value.is_empty()),
+        suspected: item.suspected,
+      })
+    })
+    .collect::<Vec<_>>();
+
+  emit_progress(
+    app,
+    progress_document_id,
+    "commenting",
+    1,
+    4,
+    "第二步：正在为已确认的梗撰写点评",
+  );
+
+  let comments_prompt = config::build_comment_system_prompt(prompt_config);
+  let comments_user = build_comment_user_payload(markdown, staged_punchlines.as_slice())?;
+  let comments_body = send_review_request_with_compat(
+    &client,
+    endpoint.as_str(),
+    model_id,
+    api_key,
+    comments_prompt.as_str(),
+    comments_user.as_str(),
+    stage_max_tokens(max_tokens, ReviewStage::Comment),
+  )
+  .await?;
+  let comments =
+    parse_structured_response::<ReviewCommentsResponse>(comments_body.as_str(), "点评撰写阶段")?;
+
+  emit_progress(
+    app,
+    progress_document_id,
+    "summarizing",
+    2,
+    4,
+    "第三步：正在生成整体汇总与总体评分",
+  );
+
+  let summary_prompt = config::build_summary_system_prompt(prompt_config);
+  let summary_user = build_summary_user_payload(markdown, staged_punchlines.as_slice())?;
+  let summary_body = send_review_request_with_compat(
+    &client,
+    endpoint.as_str(),
+    model_id,
+    api_key,
+    summary_prompt.as_str(),
+    summary_user.as_str(),
+    stage_max_tokens(max_tokens, ReviewStage::Summarize),
+  )
+  .await?;
+  let summary =
+    parse_structured_response::<ReviewSummaryResponse>(summary_body.as_str(), "整体汇总阶段")?;
+
+  emit_progress(
+    app,
+    progress_document_id,
+    "assembling",
+    3,
+    4,
+    "三步都完成了，正在合并检查结果",
+  );
+
+  let analysis = combine_review_analysis(summary, detection, comments, staged_punchlines.as_slice());
+  let raw_response = serde_json::to_string_pretty(&json!({
+    "detection": detection_body,
+    "comments": comments_body,
+    "summary": summary_body,
+  }))
+  .unwrap_or_else(|_| "{}".to_string());
+
+  Ok((analysis, raw_response))
 }
 
 async fn send_review_request(
@@ -316,7 +406,7 @@ async fn send_review_request(
   model_id: &str,
   api_key: &str,
   system_prompt: &str,
-  markdown: &str,
+  user_prompt: &str,
   max_tokens: i64,
   use_json_response_format: bool,
 ) -> Result<String, String> {
@@ -329,7 +419,7 @@ async fn send_review_request(
       { "role": "system", "content": system_prompt },
       {
         "role": "user",
-        "content": format!("请分析下面这篇单口喜剧稿件，并严格按 JSON 结构返回：\n\n{}", markdown)
+        "content": user_prompt
       }
     ]
   });
@@ -364,7 +454,47 @@ async fn send_review_request(
   Ok(body)
 }
 
-fn parse_review_analysis(body: &str) -> Result<ReviewAnalysis, String> {
+async fn send_review_request_with_compat(
+  client: &Client,
+  endpoint: &str,
+  model_id: &str,
+  api_key: &str,
+  system_prompt: &str,
+  user_prompt: &str,
+  max_tokens: i64,
+) -> Result<String, String> {
+  match send_review_request(
+    client,
+    endpoint,
+    model_id,
+    api_key,
+    system_prompt,
+    user_prompt,
+    max_tokens,
+    true,
+  )
+  .await
+  {
+    Ok(body) => Ok(body),
+    Err(err) if should_retry_with_compat(err.as_str()) => {
+      send_review_request(
+        client,
+        endpoint,
+        model_id,
+        api_key,
+        system_prompt,
+        user_prompt,
+        max_tokens.clamp(1024, 4096),
+        false,
+      )
+      .await
+      .map_err(|retry_err| format!("{err}；兼容重试也失败：{retry_err}"))
+    }
+    Err(err) => Err(err),
+  }
+}
+
+fn parse_structured_response<T: DeserializeOwned>(body: &str, label: &str) -> Result<T, String> {
   let completion: ChatCompletionResponse = serde_json::from_str(body)
     .map_err(|err| format!("无法解析 AI 返回：{} / body={}", err, body))?;
   let content = completion
@@ -374,11 +504,11 @@ fn parse_review_analysis(body: &str) -> Result<ReviewAnalysis, String> {
     .message
     .extract_text()?;
   let json_text = extract_json_payload(content.as_str())?;
-  parse_review_analysis_payload(json_text.as_str())
-    .map_err(|err| format!("{err} / content={}", json_text))
+  parse_structured_payload(json_text.as_str())
+    .map_err(|err| format!("{label}返回结构不合法：{err} / content={}", json_text))
 }
 
-fn parse_review_analysis_payload(json_text: &str) -> Result<ReviewAnalysis, String> {
+fn parse_structured_payload<T: DeserializeOwned>(json_text: &str) -> Result<T, String> {
   match serde_json::from_str(json_text) {
     Ok(analysis) => Ok(analysis),
     Err(strict_err) => match json5::from_str(json_text) {
@@ -481,7 +611,7 @@ async fn call_review_probe_api(
   model_id: &str,
   api_key: &str,
   max_tokens: i64,
-  system_prompt: &str,
+  prompt_config: &crate::models::PromptConfig,
   probe_markdown: &str,
 ) -> Result<String, String> {
   let endpoint = normalize_endpoint(base_url);
@@ -491,26 +621,151 @@ async fn call_review_probe_api(
     .build()
     .map_err(|err| err.to_string())?;
 
-  let probe_max_tokens = max_tokens.clamp(256, 4096);
-  let response_body = send_review_request(
+  let detection_prompt = config::build_detection_system_prompt(prompt_config);
+  let detection_user = format!(
+    "请阅读下面这篇完整单口喜剧稿件，并只返回真正成立的梗列表与必要的空段提示：\n\n{}",
+    probe_markdown
+  );
+  let detection_body = send_review_request_with_compat(
     &client,
     endpoint.as_str(),
     model_id,
     api_key,
-    system_prompt,
-    probe_markdown,
-    probe_max_tokens,
-    true,
+    detection_prompt.as_str(),
+    detection_user.as_str(),
+    stage_max_tokens(max_tokens, ReviewStage::Detect).clamp(256, 4096),
   )
   .await?;
 
-  let analysis = parse_review_analysis(response_body.as_str())?;
+  let detection = parse_structured_response::<ReviewDetectionResponse>(
+    detection_body.as_str(),
+    "探测笑点识别阶段",
+  )?;
   Ok(format!(
     "正式检查兼容性通过。探测稿件识别出 {} 个梗，平均分 {:.1}，本次探测使用 max_tokens={}.",
-    analysis.summary.total_punchlines,
-    analysis.summary.average_score,
-    probe_max_tokens
+    detection.punchlines.len(),
+    average_detected_score(detection.punchlines.as_slice()),
+    stage_max_tokens(max_tokens, ReviewStage::Detect).clamp(256, 4096)
   ))
+}
+
+fn average_detected_score(items: &[DetectedPunchline]) -> f64 {
+  if items.is_empty() {
+    return 0.0;
+  }
+
+  let total = items.iter().map(|item| item.score).sum::<f64>();
+  total / items.len() as f64
+}
+
+fn combine_review_analysis(
+  summary: ReviewSummaryResponse,
+  detection: ReviewDetectionResponse,
+  comments: ReviewCommentsResponse,
+  staged_punchlines: &[StagedPunchline],
+) -> ReviewAnalysis {
+  let comment_lookup = comments
+    .punchlines
+    .into_iter()
+    .map(|item| (item.id, item.comment.trim().to_string()))
+    .collect::<HashMap<_, _>>();
+
+  let detected_lookup = detection
+    .punchlines
+    .iter()
+    .map(|item| (item.anchor_text.trim().to_string(), item))
+    .collect::<HashMap<_, _>>();
+
+  let punchlines = staged_punchlines
+    .iter()
+    .filter_map(|item| {
+      let detected = detected_lookup.get(&item.anchor_text)?;
+      let comment = comment_lookup
+        .get(&item.id)
+        .cloned()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "这条梗的点评这次没顺利生成，建议重试一次拿到更完整的点评。".to_string());
+
+      Some(PunchlineReview {
+        anchor_text: item.anchor_text.clone(),
+        score: detected.score,
+        comment,
+        dependency: detected.dependency.clone(),
+        suspected: detected.suspected,
+      })
+    })
+    .collect::<Vec<_>>();
+
+  ReviewAnalysis {
+    summary: summary.summary,
+    segments: Vec::new(),
+    punchlines,
+    empty_sections: detection.empty_sections,
+  }
+}
+
+fn build_comment_user_payload(markdown: &str, punchlines: &[StagedPunchline]) -> Result<String, String> {
+  let payload = json!({
+    "article": markdown,
+    "punchlines": punchlines.iter().map(|item| {
+      json!({
+        "id": item.id,
+        "anchorText": item.anchor_text,
+        "score": item.score,
+        "dependency": item.dependency,
+        "suspected": item.suspected
+      })
+    }).collect::<Vec<_>>()
+  });
+
+  serde_json::to_string_pretty(&payload)
+    .map(|json| format!("请只为下面这些已确认的梗撰写点评，不要重复筛梗：\n\n{json}"))
+    .map_err(|err| err.to_string())
+}
+
+fn build_summary_user_payload(markdown: &str, punchlines: &[StagedPunchline]) -> Result<String, String> {
+  let payload = json!({
+    "article": markdown,
+    "punchlines": punchlines.iter().map(|item| {
+      json!({
+        "anchorText": item.anchor_text,
+        "score": item.score,
+        "dependency": item.dependency,
+        "suspected": item.suspected
+      })
+    }).collect::<Vec<_>>()
+  });
+
+  serde_json::to_string_pretty(&payload)
+    .map(|json| format!("请只基于下面的完整稿件与已确认梗列表，生成 summary：\n\n{json}"))
+    .map_err(|err| err.to_string())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ReviewStage {
+  Detect,
+  Comment,
+  Summarize,
+}
+
+fn stage_max_tokens(max_tokens: i64, stage: ReviewStage) -> i64 {
+  match stage {
+    ReviewStage::Detect => stage_budget(max_tokens, 512, 4096),
+    ReviewStage::Comment => stage_budget(max_tokens, 1024, 8192),
+    ReviewStage::Summarize => stage_budget(max_tokens, 256, 2048),
+  }
+}
+
+fn stage_budget(requested: i64, floor: i64, ceiling: i64) -> i64 {
+  if requested <= 0 {
+    return floor;
+  }
+
+  if requested < floor {
+    return requested.max(64);
+  }
+
+  requested.min(ceiling)
 }
 
 fn normalize_endpoint(base_url: &str) -> String {
