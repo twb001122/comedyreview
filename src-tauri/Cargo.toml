@@ -1,0 +1,33 @@
+[package]
+name = "punchline_workbench"
+version = "0.1.0"
+description = "A desktop punchline writing workbench for stand-up comedians"
+authors = ["Codex"]
+license = "MIT"
+repository = ""
+edition = "2021"
+rust-version = "1.77.2"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+name = "punchline_workbench_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5.6", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+json5 = "0.4"
+jsonrepair-rs = "0.1.1"
+keyring = { version = "3.6", features = ["apple-native"] }
+regex = "1.12"
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2.10.3", features = [] }
+tauri-plugin-log = "2"
+uuid = { version = "1.18", features = ["v4", "serde"] }
